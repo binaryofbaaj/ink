@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ink — a photograph, drawn in ascii</title>
+<meta name="description" content="Drop in a photo and watch it draw itself in ASCII, like ink on paper. Share it with a link. Nothing leaves your browser.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='4' fill='%23b8322a'/%3E%3Ctext x='16' y='23' font-size='20' text-anchor='middle' fill='%23fff' font-family='serif'%3E%E5%8D%B0%3C/text%3E%3C/svg%3E">
+<style>
+  :root { --bg: #f2ede3; --ink: #22201c; --soft: #8a8274; --line: #d9d1c1; --seal: #b8322a; }
+  body[data-theme="night"]  { --bg: #0f1014; --ink: #ebe6da; --soft: #7d7a72; --line: #2a2b31; }
+  body[data-theme="sakura"] { --bg: #f9edee; --ink: #5e2635; --soft: #a77c86; --line: #ecd3d8; }
+  body[data-theme="moss"]   { --bg: #e8ece2; --ink: #26331f; --soft: #78846c; --line: #d0d8c6; }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; background: var(--bg); color: var(--ink); transition: background .4s, color .4s; }
+  body { font: 14px/1.5 ui-monospace, Menlo, "SF Mono", Consolas, monospace; min-height: 100vh; display: flex; flex-direction: column; }
+  header { display: flex; align-items: baseline; gap: 18px; padding: 28px 36px 8px; flex-wrap: wrap; }
+  h1 { font: 400 44px/1 "Hiragino Mincho ProN", "Yu Mincho", "Songti SC", Georgia, serif; margin: 0; letter-spacing: .02em; }
+  header p { margin: 0; color: var(--soft); }
+  main { flex: 1; display: flex; align-items: center; justify-content: center; padding: 12px 36px; position: relative; }
+  canvas { display: block; max-width: 100%; }
+  .drop { position: fixed; inset: 14px; border: 1.5px dashed var(--soft); border-radius: 14px; display: none; align-items: center;
+          justify-content: center; font-size: 18px; color: var(--soft); background: color-mix(in srgb, var(--bg) 85%, transparent); z-index: 5; }
+  body.dragging .drop { display: flex; }
+  footer { display: flex; flex-wrap: wrap; gap: 10px 22px; align-items: center; justify-content: center; padding: 14px 36px 26px;
+           border-top: 1px solid var(--line); }
+  .group { display: flex; gap: 6px; align-items: center; }
+  .group > span { color: var(--soft); margin-right: 2px; }
+  button, label.button { font: inherit; color: var(--ink); background: transparent; border: 1px solid var(--line); border-radius: 999px;
+           padding: 5px 13px; cursor: pointer; transition: border-color .2s, background .2s; }
+  button:hover, label.button:hover { border-color: var(--ink); }
+  button[aria-pressed="true"] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+  button.primary { border-color: var(--ink); }
+  input[type=range] { accent-color: var(--ink); width: 110px; }
+  input[type=file] { display: none; }
+  .toast { position: fixed; left: 50%; bottom: 90px; transform: translate(-50%, 10px); background: var(--ink); color: var(--bg);
+           padding: 7px 16px; border-radius: 999px; opacity: 0; transition: opacity .25s, transform .25s; pointer-events: none; }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+  .viewing .edit-only { display: none; }
+  @media (max-width: 700px) { header, main, footer { padding-left: 14px; padding-right: 14px; } h1 { font-size: 34px; } }
+</style>
+</head>
+<body data-theme="paper">
+<header>
+  <h1>ink</h1>
+  <p id="tagline">a photograph, drawn in ascii. drop one anywhere — nothing leaves your browser.</p>
+</header>
+<main><canvas id="art" aria-label="ASCII drawing"></canvas></main>
+<div class="drop">let go to draw it</div>
+<footer>
+  <div class="group edit-only"><label class="button primary" for="file">choose a photo</label><input id="file" type="file" accept="image/*"></div>
+  <div class="group edit-only"><span>style</span>
+    <button data-style="ink">ink</button><button data-style="lines">lines</button><button data-style="dots">dots</button><button data-style="blocks">blocks</button></div>
+  <div class="group edit-only"><span>detail</span><input id="cols" type="range" min="40" max="160" step="4" value="104"></div>
+  <div class="group edit-only"><span>contrast</span><input id="contrast" type="range" min="0.6" max="2.2" step="0.05" value="1.1"></div>
+  <div class="group edit-only"><button id="invert" aria-pressed="false">invert</button></div>
+  <div class="group"><span>paper</span>
+    <button data-theme="paper">paper</button><button data-theme="night">night</button><button data-theme="sakura">sakura</button><button data-theme="moss">moss</button></div>
+  <div class="group"><button id="replay">replay</button><button id="share" class="primary">copy link</button><button id="png">save png</button><button id="text">copy text</button></div>
+  <div class="group viewing-only" id="make" hidden><button id="own" class="primary">make your own</button></div>
+</footer>
+<div class="toast" id="toast"></div>
+
+<script>
+"use strict";
+const $ = (s) => document.querySelector(s);
+const canvas = $("#art"), ctx = canvas.getContext("2d");
+const state = { image: null, style: "dots", theme: "paper", cols: 104, contrast: 1.1, invert: false, rows: [], started: 0, order: null };
+const DARK = { night: true };
+const RAMPS = { ink: " .,:-=+*#%@", lines: " .,:-" };
+const CELL = 0.5; // a character cell is twice as tall as it is wide
+
+// ------------------------------------------------------------------ photo → characters
+
+function grey(img, w, h) {
+  const c = document.createElement("canvas"); c.width = w; c.height = h;
+  const g = c.getContext("2d", { willReadFrequently: true });
+  g.imageSmoothingQuality = "high";
+  g.drawImage(img, 0, 0, w, h);
+  const px = g.getImageData(0, 0, w, h).data, L = new Float32Array(w * h);
+  for (let i = 0; i < L.length; i++) L[i] = (0.2126 * px[i * 4] + 0.7152 * px[i * 4 + 1] + 0.0722 * px[i * 4 + 2]) / 255;
+  // Auto-levels, then contrast around the middle.
+  const sorted = Float32Array.from(L).sort(), lo = sorted[Math.floor(L.length * 0.02)], hi = sorted[Math.floor(L.length * 0.98)];
+  const span = Math.max(0.05, hi - lo);
+  for (let i = 0; i < L.length; i++) L[i] = Math.min(1, Math.max(0, ((L[i] - lo) / span - 0.5) * state.contrast + 0.5));
+  return L;
+}
+
+function convert() {
+  const img = state.image; if (!img) return;
+  const cols = state.cols, aspect = (img.naturalHeight || img.height) / (img.naturalWidth || img.width);
+  const rows = Math.max(4, Math.round(cols * aspect * CELL));
+  // "ink" is how much ink a cell gets: dark parts of the photo on paper, bright parts on a dark page.
+  const inkFor = (v) => (!!DARK[state.theme] !== state.invert) ? v : 1 - v;
+  const out = [];
+  if (state.style === "dots") { // braille: 2×4 dots per cell, error-diffused
+    const w = cols * 2, h = rows * 4, L = grey(img, w, h), D = new Float32Array(w * h);
+    for (let i = 0; i < D.length; i++) D[i] = inkFor(L[i]);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const i = y * w + x, on = D[i] > 0.5 ? 1 : 0, e = D[i] - on; D[i] = on;
+      if (x + 1 < w) D[i + 1] += e * 7 / 16;
+      if (y + 1 < h) { if (x > 0) D[i + w - 1] += e * 3 / 16; D[i + w] += e * 5 / 16; if (x + 1 < w) D[i + w + 1] += e / 16; }
+    }
+    const bit = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
+    for (let r = 0; r < rows; r++) {
+      let line = "";
+      for (let c = 0; c < cols; c++) {
+        let b = 0;
+        for (let dy = 0; dy < 4; dy++) for (let dx = 0; dx < 2; dx++) if (D[(r * 4 + dy) * w + c * 2 + dx] > 0.5) b |= bit[dy][dx];
+        line += b ? String.fromCharCode(0x2800 + b) : " ";
+      }
+      out.push(line);
+    }
+  } else {
+    const L = grey(img, cols, rows), at = (x, y) => L[Math.min(rows - 1, Math.max(0, y)) * cols + Math.min(cols - 1, Math.max(0, x))];
+    for (let r = 0; r < rows; r++) {
+      let line = "";
+      for (let c = 0; c < cols; c++) {
+        const d = inkFor(L[r * cols + c]);
+        if (state.style === "blocks") { line += " ░▒▓█"[Math.min(4, Math.floor(d * 5))]; continue; }
+        if (state.style === "lines") { // outlines drawn with / \ | _ where the picture has edges
+          const gx = (at(c + 1, r - 1) + 2 * at(c + 1, r) + at(c + 1, r + 1)) - (at(c - 1, r - 1) + 2 * at(c - 1, r) + at(c - 1, r + 1));
+          const gy = ((at(c - 1, r + 1) + 2 * at(c, r + 1) + at(c + 1, r + 1)) - (at(c - 1, r - 1) + 2 * at(c, r - 1) + at(c + 1, r - 1))) * CELL;
+          const m = Math.hypot(gx, gy);
+          if (m > 0.55) {
+            const a = (Math.atan2(gy, gx) * 180 / Math.PI + 180) % 180; // gradient direction; the stroke runs across it
+            line += a < 22.5 || a >= 157.5 ? "|" : a < 67.5 ? "\\" : a < 112.5 ? "_" : "/";
+            continue;
+          }
+        }
+        const ramp = RAMPS[state.style === "lines" ? "lines" : "ink"];
+        line += ramp[Math.min(ramp.length - 1, Math.floor(d * ramp.length))];
+      }
+      out.push(line);
+    }
+  }
+  state.rows = out;
+  start();
+}
+
+// ------------------------------------------------------------------ drawing it in
+
+let cell = { w: 8, h: 16 };
+function layout() {
+  const cols = Math.max(...state.rows.map((r) => r.length), 1), rows = Math.max(state.rows.length, 1);
+  const main = $("main"), availW = main.clientWidth - 2 * parseFloat(getComputedStyle(main).paddingLeft), availH = Math.max(260, main.clientHeight - 24);
+  const w = Math.max(3, Math.min(availW / cols, availH / (rows * 2)));
+  cell = { w, h: w * 2 };
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(cols * cell.w * dpr); canvas.height = Math.round(rows * cell.h * dpr);
+  canvas.style.width = cols * cell.w + "px"; canvas.style.height = rows * cell.h + "px";
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+
+function hash(x, y) { let h = (x * 374761393 + y * 668265263) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); return ((h ^ (h >>> 16)) >>> 0) / 4294967296; }
+
+// Each mark gets a moment: the heaviest strokes first, a little top-down, never quite in order.
+function plan() {
+  const ramp = " .,:-=+*#%@".split("");
+  state.order = state.rows.map((line, y) => Array.from(line).map((ch, x) => {
+    if (ch === " " || ch === "\u2800") return -1;
+    let weight = ramp.indexOf(ch); weight = weight < 0 ? 0.6 : weight / ramp.length;
+    if (ch.charCodeAt(0) >= 0x2800) weight = 0.5; if ("░▒▓█".includes(ch)) weight = "░▒▓█".indexOf(ch) / 3;
+    if ("/\\|_".includes(ch)) weight = 1;
+    return (1 - weight) * 0.5 + hash(x, y) * 0.3 + (y / state.rows.length) * 0.2;
+  }));
+}
+
+function start() { plan(); layout(); state.started = performance.now(); requestAnimationFrame(frame); }
+
+const DURATION = 2600, FADE = 380;
+function paint(g, now, scale = 1, ox = 0, oy = 0) {
+  const css = getComputedStyle(document.body), ink = css.getPropertyValue("--ink").trim();
+  const w = cell.w * scale, h = cell.h * scale, t = now - state.started;
+  g.fillStyle = ink; g.textBaseline = "middle"; g.textAlign = "center";
+  g.font = `${(w / 0.6).toFixed(2)}px Menlo, "SF Mono", Consolas, monospace`;
+  let done = true;
+  state.rows.forEach((line, y) => Array.from(line).forEach((ch, x) => {
+    const at = state.order[y][x]; if (at < 0) return;
+    const age = t - at * DURATION;
+    if (age < 0) { done = false; return; }
+    const a = Math.min(1, age / FADE); if (a < 1) done = false;
+    g.globalAlpha = a;
+    const cx = ox + x * w, cy = oy + y * h, code = ch.charCodeAt(0);
+    if (code > 0x2800 && code <= 0x28ff) { // braille, drawn as dots so it looks the same everywhere
+      const bits = code - 0x2800, map = [[0, 0], [0, 1], [0, 2], [1, 0], [1, 1], [1, 2], [0, 3], [1, 3]];
+      for (let k = 0; k < 8; k++) if (bits & (1 << k)) {
+        g.beginPath(); g.arc(cx + (map[k][0] + 0.5) * w / 2, cy + (map[k][1] + 0.5) * h / 4, w * 0.17, 0, 7); g.fill();
+      }
+    } else if ("░▒▓█".includes(ch)) { // blocks as soft tiles, without the gaps fonts leave
+      g.globalAlpha = a * (["░", "▒", "▓", "█"].indexOf(ch) + 1) / 4; g.fillRect(cx, cy, w + 0.3, h + 0.3);
+    } else {
+      g.fillText(ch, cx + w / 2, cy + h / 2 + (a < 1 ? (1 - a) * -h * 0.25 : 0)); // each mark settles as it appears
+    }
+  }));
+  g.globalAlpha = 1;
+  return done;
+}
+
+function frame(now) {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (!paint(ctx, now)) requestAnimationFrame(frame);
+}
+
+// ------------------------------------------------------------------ sharing: the drawing lives in the link itself
+
+const b64 = { to: (bytes) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""),
+              from: (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0)) };
+async function pipe(bytes, stream) { return new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(stream)).arrayBuffer()); }
+
+async function encode() {
+  const json = new TextEncoder().encode(JSON.stringify({ v: 1, s: state.style, t: state.theme, r: state.rows.join("\n") }));
+  const parts = [];
+  const packed = await pipe(json, new CompressionStream("deflate-raw"));
+  for (let i = 0; i < packed.length; i += 8192) parts.push(...packed.subarray(i, i + 8192)); // btoa-safe for long drawings
+  return "1" + b64.to(Uint8Array.from(parts));
+}
+async function decode(s) {
+  if (!s.startsWith("1")) throw new Error("unknown link");
+  return JSON.parse(new TextDecoder().decode(await pipe(b64.from(s.slice(1)), new DecompressionStream("deflate-raw"))));
+}
+
+function toast(msg) { const t = $("#toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(toast.timer); toast.timer = setTimeout(() => t.classList.remove("show"), 1800); }
+
+// ------------------------------------------------------------------ controls
+
+function setTheme(name) {
+  state.theme = name; document.body.dataset.theme = name;
+  document.querySelectorAll("[data-theme]").forEach((b) => b.tagName === "BUTTON" && b.setAttribute("aria-pressed", b.dataset.theme === name));
+  if (state.image) convert(); else start();
+}
+function setStyle(name) {
+  state.style = name;
+  document.querySelectorAll("[data-style]").forEach((b) => b.setAttribute("aria-pressed", b.dataset.style === name));
+  convert();
+}
+document.querySelectorAll("button[data-theme]").forEach((b) => b.onclick = () => setTheme(b.dataset.theme));
+document.querySelectorAll("button[data-style]").forEach((b) => b.onclick = () => setStyle(b.dataset.style));
+$("#cols").oninput = (e) => { state.cols = +e.target.value; convert(); };
+$("#contrast").oninput = (e) => { state.contrast = +e.target.value; convert(); };
+$("#invert").onclick = (e) => { state.invert = !state.invert; e.target.setAttribute("aria-pressed", state.invert); convert(); };
+$("#replay").onclick = () => start();
+$("#own").onclick = () => { history.replaceState(null, "", location.pathname); location.reload(); };
+$("#text").onclick = async () => {
+  try { await navigator.clipboard.writeText(state.rows.join("\n").replace(/\u2800/g, " ")); toast("copied as text"); }
+  catch { toast("your browser didn't allow copying"); }
+};
+$("#share").onclick = async () => {
+  const url = location.origin + location.pathname + "#" + await encode();
+  history.replaceState(null, "", url);
+  try { await navigator.clipboard.writeText(url); toast(url.length > 30000 ? "link copied (it's a long one; less detail makes it shorter)" : "link copied"); }
+  catch { toast("the link is in the address bar"); }
+};
+$("#png").onclick = () => {
+  const scale = 2, pad = 48 * scale, cols = Math.max(...state.rows.map((r) => r.length)), rows = state.rows.length;
+  const c = document.createElement("canvas"); c.width = cols * cell.w * scale + pad * 2; c.height = rows * cell.h * scale + pad * 2;
+  const g = c.getContext("2d"), css = getComputedStyle(document.body);
+  g.fillStyle = css.getPropertyValue("--bg").trim(); g.fillRect(0, 0, c.width, c.height);
+  paint(g, state.started + 1e9, scale, pad, pad);
+  const s = 22 * scale; // the seal
+  g.fillStyle = css.getPropertyValue("--seal").trim(); g.fillRect(c.width - pad + 8 * scale - s, c.height - pad + 8 * scale - s, s, s);
+  g.fillStyle = "#fff"; g.font = `${s * 0.72}px "Hiragino Mincho ProN", serif`; g.textAlign = "center"; g.textBaseline = "middle";
+  g.fillText("印", c.width - pad + 8 * scale - s / 2, c.height - pad + 8 * scale - s / 2);
+  c.toBlob((blob) => { const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "ink.png"; a.click(); });
+};
+
+function openFile(file) {
+  if (!file || !file.type.startsWith("image/")) return toast("that isn't a picture");
+  const img = new Image();
+  img.onload = () => { state.image = img; leaveViewing(); convert(); };
+  img.onerror = () => toast("couldn't read that picture");
+  img.src = URL.createObjectURL(file);
+}
+$("#file").onchange = (e) => openFile(e.target.files[0]);
+let depth = 0;
+addEventListener("dragenter", (e) => { e.preventDefault(); depth++; document.body.classList.add("dragging"); });
+addEventListener("dragleave", () => { if (--depth <= 0) { depth = 0; document.body.classList.remove("dragging"); } });
+addEventListener("dragover", (e) => e.preventDefault());
+addEventListener("drop", (e) => { e.preventDefault(); depth = 0; document.body.classList.remove("dragging"); openFile(e.dataTransfer.files[0]); });
+addEventListener("paste", (e) => { const f = [...e.clipboardData.files].find((f) => f.type.startsWith("image/")); if (f) openFile(f); });
+let resizing; addEventListener("resize", () => { clearTimeout(resizing); resizing = setTimeout(() => { layout(); frame(performance.now()); }, 120); });
+
+function leaveViewing() { document.body.classList.remove("viewing"); $("#make").hidden = true; }
+
+// ------------------------------------------------------------------ the first picture: a moon over mountains, painted here
+
+function sample() {
+  const w = 960, h = 600, c = document.createElement("canvas"); c.width = w; c.height = h;
+  const g = c.getContext("2d");
+  g.fillStyle = "#fbfaf6"; g.fillRect(0, 0, w, h);
+  // A pale moon with a soft halo.
+  const halo = g.createRadialGradient(690, 150, 50, 690, 150, 150); halo.addColorStop(0, "rgba(120,120,120,.35)"); halo.addColorStop(1, "rgba(120,120,120,0)");
+  g.fillStyle = halo; g.fillRect(0, 0, w, h);
+  g.fillStyle = "#c9c7c2"; g.beginPath(); g.arc(690, 150, 58, 0, 7); g.fill();
+  g.fillStyle = "#fbfaf6"; g.beginPath(); g.arc(712, 138, 54, 0, 7); g.fill(); // a crescent
+  // Ridges painted like ink washes: dark along the top, fading into mist below.
+  const ridge = (base, amp, seed, tone, fade) => {
+    const pts = [];
+    for (let x = 0; x <= w; x += 4) { // peaks: sharp tops, wide valleys
+      const n = 1 - Math.abs(Math.sin(x * 0.0062 + seed)), m = 1 - Math.abs(Math.sin(x * 0.017 + seed * 2.3));
+      pts.push([x, base - amp * (n * n * 0.75 + m * m * 0.3 + Math.sin(x * 0.08 + seed * 5) * 0.03)]);
+    }
+    const top = Math.min(...pts.map((p) => p[1]));
+    const grad = g.createLinearGradient(0, top, 0, base + fade);
+    grad.addColorStop(0, `rgba(${tone},${tone},${tone},1)`); grad.addColorStop(1, `rgba(${tone},${tone},${tone},0)`);
+    g.fillStyle = grad; g.beginPath(); g.moveTo(0, h); pts.forEach((p) => g.lineTo(p[0], p[1])); g.lineTo(w, h); g.closePath(); g.fill();
+  };
+  ridge(330, 210, 0.6, 150, 70);
+  ridge(430, 170, 3.4, 90, 80);
+  ridge(580, 120, 1.9, 25, 60);
+  // A pine leaning out from the near ridge.
+  g.strokeStyle = "#111"; g.fillStyle = "#111"; g.lineCap = "round";
+  const branch = (x, y, len, ang, wdt, depth) => {
+    const x2 = x + Math.cos(ang) * len, y2 = y + Math.sin(ang) * len;
+    g.lineWidth = wdt; g.beginPath(); g.moveTo(x, y); g.quadraticCurveTo(x + Math.cos(ang + 0.3) * len * 0.5, y + Math.sin(ang + 0.3) * len * 0.5, x2, y2); g.stroke();
+    if (depth === 0) { g.beginPath(); g.ellipse(x2, y2, 26, 9, ang * 0.2, 0, 7); g.fill(); return; } // a needle pad
+    branch(x2, y2, len * 0.7, ang - 0.55, wdt * 0.62, depth - 1);
+    branch(x2, y2, len * 0.6, ang + 0.6, wdt * 0.62, depth - 1);
+  };
+  branch(170, 560, 120, -1.25, 13, 3);
+  const img = new Image(); img.src = c.toDataURL(); return img;
+}
+
+// ------------------------------------------------------------------ start
+
+(async function () {
+  document.querySelectorAll("[data-style]").forEach((b) => b.setAttribute("aria-pressed", b.dataset.style === state.style));
+  document.querySelectorAll("button[data-theme]").forEach((b) => b.setAttribute("aria-pressed", b.dataset.theme === state.theme));
+  const code = location.hash.slice(1);
+  if (code) {
+    try {
+      const d = await decode(code);
+      state.rows = d.r.split("\n"); state.style = d.s || "ink";
+      document.body.classList.add("viewing"); $("#make").hidden = false;
+      $("#tagline").textContent = "someone drew this for you, in ascii.";
+      state.theme = d.t || "paper"; document.body.dataset.theme = state.theme;
+      document.querySelectorAll("button[data-theme]").forEach((b) => b.setAttribute("aria-pressed", b.dataset.theme === state.theme));
+      return start();
+    } catch { toast("that link is broken, so here's a fresh page"); }
+  }
+  const img = sample(); img.onload = () => { state.image = img; convert(); };
+})();
+</script>
+</body>
+</html>
